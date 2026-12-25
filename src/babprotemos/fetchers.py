@@ -131,11 +131,12 @@ def fetch_lionbridge_completed_jobs(
         api_results: dict[str, Any] = {}
         token = captured_token["value"]
         if token:
-            for base in (
-                "https://lcx-marketplace.lionbridge.com",
-                "https://lcx-jobboard.lionbridge.com",
-            ):
-                endpoint = f"{base}/jobs/api/v1/completed"
+            # Fetch ALL completed jobs for 2026-05 through 2026-12 with pageSize=100
+            for year, month in [(2026, m) for m in range(5, 13)]:
+                endpoint = (
+                    f"https://lcx-marketplace.lionbridge.com/interface/resources/api/v2/"
+                    f"jobs/completed/{year}/{month}?page=0&pageSize=100&requestOrigin=Web"
+                )
                 try:
                     resp = context.request.get(
                         endpoint,
@@ -146,13 +147,15 @@ def fetch_lionbridge_completed_jobs(
                         timeout=30000,
                     )
                     if resp.ok:
-                        api_results[endpoint] = resp.json()
-                        print(f"[api] Fetched {endpoint} (HTTP {resp.status})")
-                        break
+                        body = resp.json()
+                        items = body.get("items", []) if isinstance(body, dict) else body
+                        tot = body.get("total", len(items)) if isinstance(body, dict) else len(items)
+                        api_results[f"{year}-{month:02d}"] = body
+                        print(f"[api] {year}-{month:02d}: fetched {len(items)} / {tot} jobs")
                     else:
-                        print(f"[api] {endpoint} -> HTTP {resp.status}")
+                        print(f"[api] {year}-{month:02d} -> HTTP {resp.status}")
                 except Exception as exc:
-                    print(f"[api] {endpoint} failed: {exc}")
+                    print(f"[api] {year}-{month:02d} failed: {exc}")
         else:
             print("[note] No Bearer token found in headers/storage; saving intercepted XHR responses only.")
 
@@ -167,7 +170,7 @@ def fetch_lionbridge_completed_jobs(
     }
     dest = out_dir / "lionbridge_completed_jobs.json"
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Saved Lionbridge data ({len(captured_responses)} intercepted responses, {len(api_results)} API calls) to {dest}")
+    print(f"Saved Lionbridge data ({len(captured_responses)} intercepted responses, {len(api_results)} monthly API calls) to {dest}")
     return dest
 
 
@@ -177,7 +180,7 @@ def fetch_symfonie_tasks(
     since_date: str = "2026-05-01",
     timeout_sec: int = 300,
 ) -> Path:
-    """Open RWS Symfonie in headed Chromium, wait for SSO login, and fetch V4 Tasks & TaskAmounts."""
+    """Open RWS Symfonie in headed Chromium, wait for SSO login, and fetch OData tasks + finances."""
     sync_playwright = _require_playwright()
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -207,7 +210,7 @@ def fetch_symfonie_tasks(
             ct = (resp.headers.get("content-type") or "").lower()
             if "json" not in ct:
                 return
-            if any(k in url.lower() for k in ("task", "amount", "project", "api/")):
+            if any(k in url.lower() for k in ("task", "amount", "finance", "order", "project", "api/", "odata/")):
                 try:
                     data = resp.json()
                     captured_responses.append({"url": url, "data": data})
@@ -220,11 +223,11 @@ def fetch_symfonie_tasks(
 
         print("Opening https://projects.moravia.com/ ...")
         print("1. Complete RWS/Moravia SSO login in the Chromium window.")
-        print("2. Once you see the Symfonie dashboard/tasks, press ENTER here.")
+        print("2. Click into ONE recent Canva task (so we capture the task finance URL), then press ENTER here.")
         page.goto("https://projects.moravia.com/", wait_until="domcontentloaded")
 
         try:
-            input("\n>>> Press ENTER in this terminal once Symfonie has loaded... ")
+            input("\n>>> Press ENTER in this terminal once Symfonie (and 1 task) has loaded... ")
         except EOFError:
             deadline = time.time() + timeout_sec
             while time.time() < deadline:
@@ -237,30 +240,54 @@ def fetch_symfonie_tasks(
         if captured_token["value"]:
             headers["Authorization"] = f"Bearer {captured_token['value']}"
 
-        def fetch_odata_collection(endpoint: str, max_pages: int = 20) -> list[dict[str, Any]]:
-            items: list[dict[str, Any]] = []
-            next_url: str | None = endpoint
-            pages = 0
-            while next_url and pages < max_pages:
-                resp = context.request.get(next_url, headers=headers, timeout=60000)
-                if not resp.ok:
-                    print(f"GET {next_url} -> HTTP {resp.status}: {resp.text()[:200]}")
-                    break
-                body = resp.json()
-                if isinstance(body, list):
-                    items.extend(body)
-                    break
-                batch = body.get("value", [])
-                items.extend(batch)
-                next_url = body.get("@odata.nextLink")
-                pages += 1
-                print(f"  {endpoint}: fetched page {pages} ({len(items)} total)")
-            return items
+        # Collect all recent task IDs from intercepted /odata/tasks responses
+        recent_task_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for ir in captured_responses:
+            if "/odata/tasks" in ir["url"] and isinstance(ir["data"], dict) and isinstance(ir["data"].get("value"), list):
+                for t in ir["data"]["value"]:
+                    tid = t.get("id")
+                    pend = str(t.get("plannedEnd") or "")
+                    if tid and tid not in seen_ids and pend >= since_date:
+                        seen_ids.add(tid)
+                        recent_task_ids.append(int(tid))
 
-        base = "https://projects.moravia.com/api/V4"
-        print("Querying Symfonie V4 API using authenticated browser session...")
-        tasks = fetch_odata_collection(f"{base}/Tasks?$top=500&$orderby=Id desc")
-        task_amounts = fetch_odata_collection(f"{base}/TaskAmounts?$top=500&$orderby=Id desc")
+        # Fetch per-task details/amounts via Symfonie's web OData / task API
+        task_details: dict[str, Any] = {}
+        print(f"Found {len(recent_task_ids)} Symfonie tasks >= {since_date}; fetching details/finances...")
+        # Probe candidate URL patterns on the first task ID
+        working_pattern: str | None = None
+        if recent_task_ids:
+            tid0 = recent_task_ids[0]
+            candidates = [
+                "https://projects.moravia.com/api/tasks/{id}/finances",
+                "https://projects.moravia.com/api/tasks/{id}/amounts",
+                "https://projects.moravia.com/odata/tasks({id})/finances",
+                "https://projects.moravia.com/odata/taskAmounts?$filter=taskId eq {id}",
+                "https://projects.moravia.com/odata/tasks({id})",
+            ]
+            for pat in candidates:
+                url = pat.format(id=tid0)
+                try:
+                    resp = context.request.get(url, headers=headers, timeout=15000)
+                    print(f"  probe {url} -> HTTP {resp.status}")
+                    if resp.ok:
+                        working_pattern = pat
+                        task_details[str(tid0)] = resp.json()
+                        break
+                except Exception as exc:
+                    print(f"  probe {url} -> ERR {exc}")
+
+        if working_pattern:
+            for tid in recent_task_ids[1:]:
+                url = working_pattern.format(id=tid)
+                try:
+                    resp = context.request.get(url, headers=headers, timeout=15000)
+                    if resp.ok:
+                        task_details[str(tid)] = resp.json()
+                except Exception:
+                    pass
+            print(f"Fetched details for {len(task_details)} / {len(recent_task_ids)} tasks using {working_pattern}")
 
         context.close()
 
@@ -268,13 +295,12 @@ def fetch_symfonie_tasks(
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "rws_symfonie",
         "since_date": since_date,
-        "tasks_count": len(tasks),
-        "task_amounts_count": len(task_amounts),
-        "tasks": tasks,
-        "task_amounts": task_amounts,
+        "recent_task_ids": recent_task_ids,
+        "working_pattern": working_pattern,
+        "task_details": task_details,
         "intercepted_responses": captured_responses,
     }
     dest = out_dir / "symfonie_tasks.json"
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Saved Symfonie data ({len(tasks)} tasks, {len(task_amounts)} amounts, {len(captured_responses)} intercepted) to {dest}")
+    print(f"Saved Symfonie data ({len(task_details)} task details, {len(captured_responses)} intercepted) to {dest}")
     return dest

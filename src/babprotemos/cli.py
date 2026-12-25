@@ -12,6 +12,7 @@ from .apply import apply_plan
 from .client import ProtemosClient
 from .fetchers import fetch_lionbridge_completed_jobs, fetch_symfonie_tasks
 from .guards import DEFAULT_MIN_LOCAL_ID, is_known_dummy_receivable
+from .lionbridge import build_lionbridge_plan, load_lionbridge_jobs
 from .snapshot import load_snapshot, pull_snapshot
 from .welocalize import build_welocalize_plan, write_plan_files
 
@@ -111,6 +112,33 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return 0 if not summary["errors"] else 1
 
 
+def cmd_plan_lionbridge(args: argparse.Namespace) -> int:
+    snap = load_snapshot(Path(args.snapshot_dir))
+    jobs = load_lionbridge_jobs(Path(args.jobs_json))
+    ops, unmatched = build_lionbridge_plan(snap, jobs, min_local_id=args.min_local_id)
+    csv_path, json_path = write_plan_files(ops, Path(args.out_dir), prefix="lionbridge_plan")
+
+    high = [o for o in ops if o.confidence == "HIGH"]
+    review = [o for o in ops if o.confidence != "HIGH"]
+    by_proj = sorted({o.project_local_id for o in high})
+    total_usd = sum(o.new_total for o in high)
+
+    print(f"Loaded {len(jobs)} unique Lionbridge completed jobs.")
+    print(f"Lionbridge plan written to:\n  CSV : {csv_path}\n  JSON: {json_path}")
+    print(f"\nPlanned receivable ops : {len(ops)} across {len({o.project_local_id for o in ops})} projects")
+    print(f"  HIGH (auto-approved) : {len(high)} ops across {len(by_proj)} projects (total: ${total_usd:,.2f})")
+    print(f"  REVIEW (flagged)     : {len(review)} ops")
+    if review:
+        print("\nFlagged for manual review:")
+        for o in review:
+            print(f"  P{o.project_local_id} | {o.project_name[:50]} | ${o.new_total:.2f} | PO={o.po_number} | {o.flag}")
+    if unmatched:
+        print(f"\nUnmatched / partial Lionbridge projects ({len(unmatched)}):")
+        for u in unmatched:
+            print(f"  P{u['project_local_id']} | {u['start_date']} | {u['name'][:55]} | {u['reason']}")
+    return 0
+
+
 def cmd_fetch_lionbridge(args: argparse.Namespace) -> int:
     fetch_lionbridge_completed_jobs(
         out_dir=Path(args.out_dir),
@@ -149,6 +177,13 @@ def main(argv: list[str] | None = None) -> int:
     p_welo.add_argument("--min-local-id", type=int, default=DEFAULT_MIN_LOCAL_ID)
     p_welo.set_defaults(func=cmd_plan_welocalize)
 
+    p_lb = sub.add_parser("plan-lionbridge", help="Generate dry-run Lionbridge receivable plan from Job Board JSON")
+    p_lb.add_argument("--snapshot-dir", default="data/snapshot")
+    p_lb.add_argument("--jobs-json", default="data/external/lionbridge_completed_jobs.json")
+    p_lb.add_argument("--out-dir", default="previews")
+    p_lb.add_argument("--min-local-id", type=int, default=DEFAULT_MIN_LOCAL_ID)
+    p_lb.set_defaults(func=cmd_plan_lionbridge)
+
     p_app = sub.add_parser("apply", help="Dry-run or execute an approved receivable plan")
     p_app.add_argument("--plan", required=True, help="Path to plan JSON file")
     p_app.add_argument("--backup-dir", default="snapshots", help="Pre-write backup directory")
@@ -171,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_fsym = sub.add_parser(
         "fetch-symfonie",
-        help="Open headed Chromium for RWS Symfonie SSO and save V4 Tasks & TaskAmounts",
+        help="Open headed Chromium for RWS Symfonie SSO and save OData tasks + finances",
     )
     p_fsym.add_argument("--out-dir", default="data/external")
     p_fsym.add_argument("--profile-dir", default="data/browser_profile/symfonie")
