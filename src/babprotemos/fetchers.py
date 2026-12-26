@@ -171,10 +171,10 @@ def fetch_lionbridge_completed_jobs(
 def fetch_symfonie_tasks(
     out_dir: Path,
     profile_dir: Path,
-    since_date: str = "2026-05-01",
+    since_date: str = "2026-04-25",
     timeout_sec: int = 300,
 ) -> Path:
-    """Open RWS Symfonie in headed Chromium, wait for task list & 1 opened task, and save finances."""
+    """Open RWS Symfonie in headed Chromium, fetch recent /odata/tasks and /task/{id}/financial/flat data."""
     sync_playwright = _require_playwright()
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -204,85 +204,129 @@ def fetch_symfonie_tasks(
             ct = (resp.headers.get("content-type") or "").lower()
             if "json" not in ct:
                 return
-            if any(k in url.lower() for k in ("task", "amount", "finance", "order", "project", "api/", "odata/")):
-                try:
-                    data = resp.json()
-                    captured_responses.append({"url": url, "data": data})
-                    print(f"[captured] {url[:110]}")
-                except Exception:
-                    pass
+            try:
+                data = resp.json()
+                captured_responses.append({"url": url, "data": data})
+                print(f"[captured] {url[:115]}")
+            except Exception:
+                pass
 
-        # Listen across ALL tabs/popups (Symfonie often opens task details in a new tab)
         context.on("request", handle_request)
         context.on("response", handle_response)
 
         print("Opening https://projects.moravia.com/ ...")
-        print("1. Complete RWS/Moravia SSO login if prompted.")
-        print("2. Wait for the tasks list to load, then click into ONE recent Canva task (Finances/Amounts tab).")
-        print("3. Once you see [captured] lines for that task, type 'done' and press ENTER here.")
+        print("Complete RWS/Moravia SSO login if prompted. Waiting automatically for Symfonie to load...")
         page.goto("https://projects.moravia.com/", wait_until="domcontentloaded")
 
-        # Require explicit 'done' so pasted newlines cannot prematurely close the browser
-        while True:
-            try:
-                ans = input("\n>>> Type 'done' and press ENTER once 1 Canva task has loaded: ").strip().lower()
-            except EOFError:
-                page.wait_for_timeout(5000)
+        # Wait until we are on projects.moravia.com (past SSO) and cookies are active
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            cur = page.url.lower()
+            if cur.startswith("https://projects.moravia.com/") and "signin" not in cur and "login" not in cur:
+                page.wait_for_timeout(3000)
                 break
-            if ans in {"done", "d", "ok", "y", "yes"}:
-                break
-            print("    (Waiting... type 'done' + ENTER when ready)")
+            page.wait_for_timeout(1000)
 
         headers: dict[str, str] = {"Accept": "application/json"}
         if captured_token["value"]:
             headers["Authorization"] = f"Bearer {captured_token['value']}"
 
-        # Collect all recent task IDs from intercepted /odata/tasks responses
-        recent_task_ids: list[int] = []
-        seen_ids: set[int] = set()
+        # 1. Fetch newest tasks directly from Symfonie's web OData endpoint
+        tasks_by_id: dict[int, dict[str, Any]] = {}
+        next_url: str | None = (
+            "https://projects.moravia.com/odata/tasks"
+            "?$orderby=id%20desc&$top=100&$filter=(isArchived%20eq%20false)"
+        )
+        for page_idx in range(3):
+            if not next_url:
+                break
+            try:
+                resp = context.request.get(next_url, headers=headers, timeout=30000)
+                if not resp.ok:
+                    print(f"  [odata] page {page_idx + 1} -> HTTP {resp.status}")
+                    break
+                body = resp.json()
+                batch = body.get("value", []) if isinstance(body, dict) else []
+                for t in batch:
+                    if t.get("id"):
+                        tasks_by_id[int(t["id"])] = t
+                print(f"  [odata] tasks page {page_idx + 1}: {len(batch)} items (total unique: {len(tasks_by_id)})")
+                next_url = body.get("@odata.nextLink") if isinstance(body, dict) else None
+            except Exception as exc:
+                print(f"  [odata] page {page_idx + 1} failed: {exc}")
+                break
+
+        # Also merge any tasks captured from page traffic
         for ir in captured_responses:
             if "/odata/tasks" in ir["url"].lower() and isinstance(ir["data"], dict) and isinstance(ir["data"].get("value"), list):
                 for t in ir["data"]["value"]:
-                    tid = t.get("id")
-                    pend = str(t.get("plannedEnd") or "")
-                    if tid and tid not in seen_ids and pend >= since_date:
-                        seen_ids.add(tid)
-                        recent_task_ids.append(int(tid))
+                    if t.get("id"):
+                        tasks_by_id[int(t["id"])] = t
 
-        # Discover any task-detail/finance URL pattern captured when the user opened a task
-        task_details: dict[str, Any] = {}
-        working_pattern: str | None = None
-        if recent_task_ids:
-            tid0 = recent_task_ids[0]
-            candidates = [
-                "https://projects.moravia.com/api/tasks/{id}/finances",
-                "https://projects.moravia.com/api/tasks/{id}/amounts",
-                "https://projects.moravia.com/odata/tasks({id})/finances",
-                "https://projects.moravia.com/odata/taskAmounts?$filter=taskId eq {id}",
-                "https://projects.moravia.com/odata/tasks({id})",
-            ]
-            for pat in candidates:
-                url = pat.format(id=tid0)
-                try:
-                    resp = context.request.get(url, headers=headers, timeout=15000)
-                    print(f"  probe {url} -> HTTP {resp.status}")
-                    if resp.ok:
-                        working_pattern = pat
-                        task_details[str(tid0)] = resp.json()
+        recent_tasks = [
+            t for t in tasks_by_id.values()
+            if str(t.get("plannedEnd") or "") >= since_date
+        ]
+        recent_tasks.sort(key=lambda x: int(x["id"]), reverse=True)
+        print(f"Found {len(recent_tasks)} Symfonie tasks with plannedEnd >= {since_date}.")
+
+        # 2. Visit the first recent task's /financial/flat page to discover its exact JSON/OData endpoint
+        task_financials: dict[str, Any] = {}
+        discovered_pattern: str | None = None
+        if recent_tasks:
+            tid0 = int(recent_tasks[0]["id"])
+            before_count = len(captured_responses)
+            fin_url = f"https://projects.moravia.com/task/{tid0}/financial/flat"
+            print(f"Inspecting {fin_url} to discover financials API...")
+            page.goto(fin_url, wait_until="networkidle", timeout=30000)
+            page.wait_for_timeout(2000)
+
+            # Look for any newly captured JSON URL containing tid0
+            for ir in captured_responses[before_count:]:
+                u = ir["url"]
+                if str(tid0) in u and any(k in u.lower() for k in ("finan", "amount", "flat", "order", "price", "bill")):
+                    discovered_pattern = u.replace(str(tid0), "{id}")
+                    task_financials[str(tid0)] = ir["data"]
+                    print(f"[discovered] Financials endpoint: {discovered_pattern}")
+                    break
+
+            # Fallback: if any JSON response contained tid0 at all
+            if not discovered_pattern:
+                for ir in captured_responses[before_count:]:
+                    u = ir["url"]
+                    if str(tid0) in u:
+                        discovered_pattern = u.replace(str(tid0), "{id}")
+                        task_financials[str(tid0)] = ir["data"]
+                        print(f"[discovered-fallback] Endpoint: {discovered_pattern}")
                         break
-                except Exception as exc:
-                    print(f"  probe {url} -> ERR {exc}")
 
-        if working_pattern:
-            for tid in recent_task_ids[1:]:
-                url = working_pattern.format(id=tid)
-                try:
-                    resp = context.request.get(url, headers=headers, timeout=15000)
-                    if resp.ok:
-                        task_details[str(tid)] = resp.json()
-                except Exception:
-                    pass
-            print(f"Fetched details for {len(task_details)} / {len(recent_task_ids)} tasks using {working_pattern}")
+            # 3. Replay discovered endpoint for ALL recent tasks (or scrape rendered text if server-rendered)
+            if discovered_pattern:
+                print(f"Fetching financials for all {len(recent_tasks)} recent tasks...")
+                for idx, t in enumerate(recent_tasks, 1):
+                    tid = int(t["id"])
+                    if str(tid) in task_financials:
+                        continue
+                    u = discovered_pattern.replace("{id}", str(tid))
+                    try:
+                        resp = context.request.get(u, headers=headers, timeout=20000)
+                        if resp.ok:
+                            task_financials[str(tid)] = resp.json()
+                    except Exception:
+                        pass
+                    if idx % 20 == 0:
+                        print(f"  progress: {idx}/{len(recent_tasks)} tasks")
+            else:
+                print("No JSON financials endpoint detected; reading /financial/flat page text directly...")
+                for idx, t in enumerate(recent_tasks, 1):
+                    tid = int(t["id"])
+                    try:
+                        page.goto(f"https://projects.moravia.com/task/{tid}/financial/flat", wait_until="networkidle", timeout=20000)
+                        task_financials[str(tid)] = {"page_text": page.inner_text("body")[:3000]}
+                    except Exception as exc:
+                        task_financials[str(tid)] = {"error": str(exc)}
+                    if idx % 10 == 0:
+                        print(f"  progress: {idx}/{len(recent_tasks)} tasks")
 
         context.close()
 
@@ -290,12 +334,13 @@ def fetch_symfonie_tasks(
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "rws_symfonie",
         "since_date": since_date,
-        "recent_task_ids": recent_task_ids,
-        "working_pattern": working_pattern,
-        "task_details": task_details,
-        "intercepted_responses": captured_responses,
+        "recent_tasks_count": len(recent_tasks),
+        "discovered_pattern": discovered_pattern,
+        "recent_tasks": recent_tasks,
+        "task_financials": task_financials,
+        "intercepted_responses": captured_responses[-30:],
     }
     dest = out_dir / "symfonie_tasks.json"
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Saved Symfonie data ({len(recent_task_ids)} recent IDs, {len(task_details)} details, {len(captured_responses)} intercepted) to {dest}")
+    print(f"Saved Symfonie data ({len(recent_tasks)} tasks, {len(task_financials)} financials) to {dest}")
     return dest
