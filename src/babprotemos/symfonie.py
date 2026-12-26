@@ -120,14 +120,14 @@ def build_symfonie_plan(
     for p in payables:
         pay_by_proj[p["project_id"]].append(p)
 
-    # Filter blank RWS projects (exclude RWS Life Sciences code pattern `^\d{3}-[A-Z0-9]+-[A-Z]+`)
+    # Filter blank RWS projects (exclude RWS Life Sciences code pattern `^\d{2,3}-[A-Z0-9]+-[A-Z]+`)
     rws_projs = [
         p
         for p in projects
         if p.get("client_id") == RWS_CLIENT_ID
         and int(p.get("local_id") or 0) >= min_local_id
         and not rec_by_proj.get(p["id"])
-        and not re.match(r"^\d{3}-[A-Z0-9]+-[A-Z]+", p["name"])
+        and not re.match(r"^\d{2,3}-[A-Z0-9]+-[A-Z]+", p["name"])
     ]
     # Sort so projects WITH language pairs & payables get priority over empty duplicate shells
     rws_projs.sort(
@@ -145,22 +145,24 @@ def build_symfonie_plan(
     for proj in rws_projs:
         pname = proj["name"]
         p_norm = _norm_text(pname)
+        p_dates = set(re.findall(r"\b20\d{2}-\d{2}-\d{2}\b", p_norm))
         start_date = (proj.get("start_at") or "")[:10]
         proj_lps = [x["lang_pair_id"] for x in proj.get("projectLangPairs", [])]
         proj_lp_names = [lang_pairs.get(lp, "") for lp in proj_lps]
 
-        # Find matching Symfonie tasks
+        # Find matching Symfonie tasks (strict: never match across different drop dates)
         candidates: list[dict[str, Any]] = []
         for st in sym_tasks:
             j_norm = _norm_text(st["job_name"])
             if not j_norm:
                 continue
-            # Exact normalized match, or strong substring match (>= 28 chars)
+            j_dates = set(re.findall(r"\b20\d{2}-\d{2}-\d{2}\b", j_norm))
+            if p_dates and j_dates and not (p_dates & j_dates):
+                continue
             is_match = (
                 p_norm == j_norm
-                or (len(p_norm) >= 28 and p_norm in j_norm)
-                or (len(j_norm) >= 28 and j_norm in p_norm)
-                or (len(p_norm) >= 35 and len(j_norm) >= 35 and p_norm[:40] == j_norm[:40])
+                or (len(p_norm) >= 24 and p_norm in j_norm)
+                or (len(j_norm) >= 24 and j_norm in p_norm)
             )
             if not is_match:
                 continue
