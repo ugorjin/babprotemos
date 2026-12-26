@@ -14,6 +14,7 @@ from .fetchers import fetch_lionbridge_completed_jobs, fetch_symfonie_tasks
 from .guards import DEFAULT_MIN_LOCAL_ID, is_known_dummy_receivable
 from .lionbridge import build_lionbridge_plan, load_lionbridge_jobs
 from .snapshot import load_snapshot, pull_snapshot
+from .symfonie import build_symfonie_plan, load_symfonie_data
 from .welocalize import build_welocalize_plan, write_plan_files
 
 
@@ -139,6 +140,32 @@ def cmd_plan_lionbridge(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan_symfonie(args: argparse.Namespace) -> int:
+    snap = load_snapshot(Path(args.snapshot_dir))
+    sym_tasks = load_symfonie_data(Path(args.symfonie_json))
+    ops, unmatched = build_symfonie_plan(snap, sym_tasks, min_local_id=args.min_local_id)
+    csv_path, json_path = write_plan_files(ops, Path(args.out_dir), prefix="symfonie_plan")
+
+    high = [o for o in ops if o.confidence == "HIGH"]
+    review = [o for o in ops if o.confidence != "HIGH"]
+    total_usd = sum(o.new_total for o in high)
+
+    print(f"Loaded {len(sym_tasks)} billable Symfonie tasks.")
+    print(f"Symfonie plan written to:\n  CSV : {csv_path}\n  JSON: {json_path}")
+    print(f"\nPlanned receivable ops : {len(ops)} across {len({o.project_local_id for o in ops})} projects")
+    print(f"  HIGH (auto-approved) : {len(high)} ops across {len({o.project_local_id for o in high})} projects (total: ${total_usd:,.2f})")
+    print(f"  REVIEW (flagged)     : {len(review)} ops")
+    if review:
+        print("\nFlagged for manual review:")
+        for o in review:
+            print(f"  P{o.project_local_id} | {o.start_date} | {o.project_name[:48]} | {o.new_unit_amount} {o.unit_name} (${o.new_total:.2f}) | PO={o.po_number} | {o.flag}")
+    if unmatched:
+        print(f"\nUnmatched / duplicate RWS Symfonie projects ({len(unmatched)}):")
+        for u in unmatched:
+            print(f"  P{u['project_local_id']} | {u['start_date']} | {u['name'][:55]} | {u['reason']}")
+    return 0
+
+
 def cmd_fetch_lionbridge(args: argparse.Namespace) -> int:
     fetch_lionbridge_completed_jobs(
         out_dir=Path(args.out_dir),
@@ -183,6 +210,13 @@ def main(argv: list[str] | None = None) -> int:
     p_lb.add_argument("--out-dir", default="previews")
     p_lb.add_argument("--min-local-id", type=int, default=DEFAULT_MIN_LOCAL_ID)
     p_lb.set_defaults(func=cmd_plan_lionbridge)
+
+    p_sym = sub.add_parser("plan-symfonie", help="Generate dry-run RWS Symfonie receivable plan from Symfonie JSON")
+    p_sym.add_argument("--snapshot-dir", default="data/snapshot")
+    p_sym.add_argument("--symfonie-json", default="data/external/symfonie_tasks.json")
+    p_sym.add_argument("--out-dir", default="previews")
+    p_sym.add_argument("--min-local-id", type=int, default=DEFAULT_MIN_LOCAL_ID)
+    p_sym.set_defaults(func=cmd_plan_symfonie)
 
     p_app = sub.add_parser("apply", help="Dry-run or execute an approved receivable plan")
     p_app.add_argument("--plan", required=True, help="Path to plan JSON file")
