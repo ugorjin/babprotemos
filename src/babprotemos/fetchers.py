@@ -427,6 +427,7 @@ def fetch_lionbridge_eprocurement(
         target_views = [
             ("POs_ToAccept", "https://eprocurement.lionbridge.com/En-US/POs/Views/ToAccept.aspx"),
             ("POs_ToInvoice", "https://eprocurement.lionbridge.com/En-US/POs/Views/ToInvoice.aspx"),
+            ("Invoices_Created", "https://eprocurement.lionbridge.com/En-US/Invoices/Views/Created.aspx"),
             ("Invoices_Submitted", "https://eprocurement.lionbridge.com/En-US/Invoices/Views/Processed.aspx"),
         ]
 
