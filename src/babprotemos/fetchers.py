@@ -508,8 +508,8 @@ def fetch_welocalize_tasks(
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    captured_headers: dict[str, str] = {}
-    ready = {"ok": False}
+    history_headers: dict[str, str] = {}
+    got_history = {"ok": False}
 
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
@@ -520,35 +520,38 @@ def fetch_welocalize_tasks(
         page = context.pages[0] if context.pages else context.new_page()
 
         def handle_request(req: Any) -> None:
-            if "hypnos.welocalize.tools" in req.url.lower():
-                auth = req.headers.get("authorization") or req.headers.get("Authorization")
-                if auth:
-                    captured_headers["Authorization"] = auth
-
-        def handle_response(resp: Any) -> None:
-            if "hypnos.welocalize.tools/v" in resp.url.lower() and resp.status == 200:
-                if not ready["ok"]:
-                    print(f"[detected] Authenticated hypnos.welocalize.tools session ({resp.url[:80]})")
-                ready["ok"] = True
+            if "hypnos.welocalize.tools/v2/task-list/history" in req.url.lower() and not got_history["ok"]:
+                try:
+                    raw_hdrs = req.all_headers()
+                except Exception:
+                    raw_hdrs = req.headers
+                for k, v in raw_hdrs.items():
+                    kl = k.lower()
+                    if kl.startswith(":") or kl in ("host", "content-length", "accept-encoding"):
+                        continue
+                    history_headers[k] = v
+                got_history["ok"] = True
+                print(f"[detected] Captured live task-list/history headers ({len(history_headers)} headers)")
 
         context.on("request", handle_request)
-        context.on("response", handle_response)
 
         print("Opening https://junction.welocalize.com/vendor-portal/tasks ...")
-        print("Complete Okta SSO login if prompted. Waiting automatically for hypnos.welocalize.tools...")
+        print("1. Complete Okta SSO login if prompted.")
+        print("2. Click the 'History' / 'Completed' tab once so a live task-list/history request fires.")
+        print("   (Script will then auto-paginate May–Dec 2026 and close automatically.)")
         page.goto("https://junction.welocalize.com/vendor-portal/tasks", wait_until="domcontentloaded")
 
         deadline = time.time() + timeout_sec
-        while time.time() < deadline and not ready["ok"]:
+        while time.time() < deadline and not got_history["ok"]:
             page.wait_for_timeout(1000)
 
-        if not ready["ok"]:
+        if not got_history["ok"]:
             context.close()
-            raise TimeoutError(f"Timed out after {timeout_sec}s waiting for Welocalize Junction login.")
+            raise TimeoutError(f"Timed out after {timeout_sec}s waiting for a live task-list/history request.")
 
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1000)
 
-        # Auto-paginate ALL completed tasks from 2026-05-01 through 2026-12-31
+        # Replay exact headers via context.request.get (zero CORS preflight)
         all_tasks: dict[int, dict[str, Any]] = {}
         offset = 0
         limit = 100
@@ -560,33 +563,11 @@ def fetch_welocalize_tasks(
                 "&%24min.completedDate=2026-05-01T00%3A00%3A00.000Z"
                 "&%24max.completedDate=2026-12-31T23%3A59%3A59.999Z"
             )
-            body = None
-            try:
-                res = page.evaluate(
-                    """async ([u, hdrs]) => {
-                        const r = await fetch(u, { credentials: 'include', headers: hdrs });
-                        const text = await r.text();
-                        return { ok: r.ok, status: r.status, text };
-                    }""",
-                    [url, captured_headers],
-                )
-                if res.get("ok"):
-                    body = json.loads(res["text"])
-                else:
-                    print(f"  [fetch] offset={offset} -> HTTP {res.get('status')}")
-            except Exception as exc:
-                print(f"  [fetch] offset={offset} failed ({exc}); falling back to direct tab navigation...")
-
-            if body is None:
-                # Top-level navigation avoids CORS preflight completely
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                raw_txt = page.inner_text("body")
-                try:
-                    body = json.loads(raw_txt)
-                except Exception:
-                    print(f"  [goto] offset={offset} non-JSON response: {raw_txt[:200]}")
-                    break
-
+            resp = context.request.get(url, headers=history_headers, timeout=30000)
+            if not resp.ok:
+                print(f"  [api] offset={offset} -> HTTP {resp.status}: {resp.text()[:200]}")
+                break
+            body = resp.json()
             rows = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
             meta = body.get("meta", {}) if isinstance(body, dict) else {}
             for r in rows:
