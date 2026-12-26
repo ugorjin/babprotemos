@@ -789,23 +789,18 @@ TARGETS = [
 ]
 
 SQL_MSG = """
+WITH q AS (SELECT websearch_to_tsquery('simple', %(q)s) AS q),
+hits AS (
+    SELECT m.id FROM messages m, q
+    WHERE m.sent_at >= '2026-04-15' AND m.tsv @@ q.q
+    UNION
+    SELECT m.id FROM attachments a JOIN messages m ON m.id = a.message_pk, q
+    WHERE m.sent_at >= '2026-04-15' AND a.tsv @@ q.q
+)
 SELECT m.id, m.sent_at, m.from_addr, m.from_name, m.subject,
        LEFT(coalesce(m.body_text, ''), 6000) AS body_text,
        m.has_attachments
-FROM messages m
-WHERE m.sent_at >= '2026-04-15'
-  AND (
-      m.tsv @@ websearch_to_tsquery('simple', %(q)s)
-      OR m.subject ILIKE %(like)s
-      OR m.body_text ILIKE %(like)s
-      OR EXISTS (
-          SELECT 1 FROM attachments a
-          WHERE a.message_pk = m.id
-            AND (a.tsv @@ websearch_to_tsquery('simple', %(q)s)
-                 OR a.filename ILIKE %(like)s
-                 OR a.extracted_text ILIKE %(like)s)
-      )
-  )
+FROM messages m JOIN hits h ON h.id = m.id
 ORDER BY m.sent_at DESC
 LIMIT 12
 """
