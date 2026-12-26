@@ -521,11 +521,9 @@ def fetch_welocalize_tasks(
 
         def handle_request(req: Any) -> None:
             if "hypnos.welocalize.tools" in req.url.lower():
-                hdrs = req.headers
-                for k, v in hdrs.items():
-                    kl = k.lower()
-                    if kl == "authorization" or kl.startswith("x-"):
-                        captured_headers[k] = v
+                auth = req.headers.get("authorization") or req.headers.get("Authorization")
+                if auth:
+                    captured_headers["Authorization"] = auth
 
         def handle_response(resp: Any) -> None:
             if "hypnos.welocalize.tools/v" in resp.url.lower() and resp.status == 200:
@@ -550,8 +548,7 @@ def fetch_welocalize_tasks(
 
         page.wait_for_timeout(2000)
 
-        # Auto-paginate ALL completed tasks from 2026-05-01 through 2026-12-31 using in-page fetch()
-        # so the browser sends exact Origin, Referer, credentials/cookies, and any captured auth headers.
+        # Auto-paginate ALL completed tasks from 2026-05-01 through 2026-12-31
         all_tasks: dict[int, dict[str, Any]] = {}
         offset = 0
         limit = 100
@@ -563,18 +560,33 @@ def fetch_welocalize_tasks(
                 "&%24min.completedDate=2026-05-01T00%3A00%3A00.000Z"
                 "&%24max.completedDate=2026-12-31T23%3A59%3A59.999Z"
             )
-            res = page.evaluate(
-                """async ([u, hdrs]) => {
-                    const r = await fetch(u, { credentials: 'include', headers: { Accept: 'application/json', ...hdrs } });
-                    const text = await r.text();
-                    return { ok: r.ok, status: r.status, text };
-                }""",
-                [url, captured_headers],
-            )
-            if not res.get("ok"):
-                print(f"  [api] offset={offset} -> HTTP {res.get('status')}: {str(res.get('text', ''))[:200]}")
-                break
-            body = json.loads(res["text"])
+            body = None
+            try:
+                res = page.evaluate(
+                    """async ([u, hdrs]) => {
+                        const r = await fetch(u, { credentials: 'include', headers: hdrs });
+                        const text = await r.text();
+                        return { ok: r.ok, status: r.status, text };
+                    }""",
+                    [url, captured_headers],
+                )
+                if res.get("ok"):
+                    body = json.loads(res["text"])
+                else:
+                    print(f"  [fetch] offset={offset} -> HTTP {res.get('status')}")
+            except Exception as exc:
+                print(f"  [fetch] offset={offset} failed ({exc}); falling back to direct tab navigation...")
+
+            if body is None:
+                # Top-level navigation avoids CORS preflight completely
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                raw_txt = page.inner_text("body")
+                try:
+                    body = json.loads(raw_txt)
+                except Exception:
+                    print(f"  [goto] offset={offset} non-JSON response: {raw_txt[:200]}")
+                    break
+
             rows = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
             meta = body.get("meta", {}) if isinstance(body, dict) else {}
             for r in rows:
