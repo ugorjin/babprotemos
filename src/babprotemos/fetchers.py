@@ -522,9 +522,10 @@ def fetch_welocalize_tasks(
         def handle_request(req: Any) -> None:
             if "hypnos.welocalize.tools" in req.url.lower():
                 hdrs = req.headers
-                for k in ("authorization", "x-auth-token", "x-api-key"):
-                    if hdrs.get(k):
-                        captured_headers[k] = hdrs[k]
+                for k, v in hdrs.items():
+                    kl = k.lower()
+                    if kl == "authorization" or kl.startswith("x-"):
+                        captured_headers[k] = v
 
         def handle_response(resp: Any) -> None:
             if "hypnos.welocalize.tools/v" in resp.url.lower() and resp.status == 200:
@@ -547,10 +548,10 @@ def fetch_welocalize_tasks(
             context.close()
             raise TimeoutError(f"Timed out after {timeout_sec}s waiting for Welocalize Junction login.")
 
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(2000)
 
-        # Auto-paginate ALL completed tasks from 2026-05-01 through 2026-12-31
-        req_headers = {"Accept": "application/json", **captured_headers}
+        # Auto-paginate ALL completed tasks from 2026-05-01 through 2026-12-31 using in-page fetch()
+        # so the browser sends exact Origin, Referer, credentials/cookies, and any captured auth headers.
         all_tasks: dict[int, dict[str, Any]] = {}
         offset = 0
         limit = 100
@@ -562,11 +563,18 @@ def fetch_welocalize_tasks(
                 "&%24min.completedDate=2026-05-01T00%3A00%3A00.000Z"
                 "&%24max.completedDate=2026-12-31T23%3A59%3A59.999Z"
             )
-            resp = context.request.get(url, headers=req_headers, timeout=30000)
-            if not resp.ok:
-                print(f"  [api] offset={offset} -> HTTP {resp.status}: {resp.text()[:200]}")
+            res = page.evaluate(
+                """async ([u, hdrs]) => {
+                    const r = await fetch(u, { credentials: 'include', headers: { Accept: 'application/json', ...hdrs } });
+                    const text = await r.text();
+                    return { ok: r.ok, status: r.status, text };
+                }""",
+                [url, captured_headers],
+            )
+            if not res.get("ok"):
+                print(f"  [api] offset={offset} -> HTTP {res.get('status')}: {str(res.get('text', ''))[:200]}")
                 break
-            body = resp.json()
+            body = json.loads(res["text"])
             rows = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
             meta = body.get("meta", {}) if isinstance(body, dict) else {}
             for r in rows:
