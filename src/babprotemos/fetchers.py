@@ -410,63 +410,77 @@ def fetch_lionbridge_eprocurement(
             }
 
         page_snapshots: list[dict[str, Any]] = []
-        dash = scrape_page(eproc_page)
-        page_snapshots.append(dash)
-        print(f"[scraped] Dashboard ({len(dash['tables'])} tables, {len(dash['links'])} links)")
-
-        # Collect POs tab, Invoices tab, and "More..." link URLs from Dashboard
-        follow_urls: list[tuple[str, str]] = []
-        seen_urls: set[str] = {eproc_page.url}
-        for lnk in dash["links"]:
-            txt = lnk["text"].strip().lower()
-            href = lnk["href"]
-            if not href.startswith("http") or "eprocurement.lionbridge.com" not in href.lower():
-                continue
-            if txt in {"pos", "more...", "more", "invoices"} and href not in seen_urls:
-                seen_urls.add(href)
-                follow_urls.append((lnk["text"].strip(), href))
-
-        # Navigate each key tab (POs, More..., Invoices) automatically
         po_detail_urls: list[tuple[str, str]] = []
-        for label, url in follow_urls:
+        seen_urls: set[str] = set()
+
+        def scrape_current_view(label: str) -> None:
+            snap = scrape_page(eproc_page)
+            snap["label"] = label
+            page_snapshots.append(snap)
+            print(f"[scraped] {label} ({len(snap['tables'])} tables)")
+            for lnk in snap["links"]:
+                h = lnk["href"]
+                if "read.aspx" in h.lower() and h not in seen_urls:
+                    seen_urls.add(h)
+                    po_detail_urls.append((f"{label}:{len(po_detail_urls)+1}", h))
+
+        target_views = [
+            ("POs_ToAccept", "https://eprocurement.lionbridge.com/En-US/POs/Views/ToAccept.aspx"),
+            ("POs_ToInvoice", "https://eprocurement.lionbridge.com/En-US/POs/Views/ToInvoice.aspx"),
+            ("Invoices_Submitted", "https://eprocurement.lionbridge.com/En-US/Invoices/Views/Processed.aspx"),
+        ]
+
+        for view_name, view_url in target_views:
             try:
-                print(f"[nav] Opening '{label}' -> {url}")
-                eproc_page.goto(url, wait_until="networkidle", timeout=30000)
-                eproc_page.wait_for_timeout(1500)
-                snap = scrape_page(eproc_page)
-                page_snapshots.append(snap)
-                print(f"[scraped] '{label}' ({len(snap['tables'])} tables, {len(snap['links'])} links)")
-                for lnk in snap["links"]:
-                    t = lnk["text"].strip()
-                    h = lnk["href"]
-                    if t.isdigit() and len(t) >= 7 and h.startswith("http") and h not in seen_urls:
-                        seen_urls.add(h)
-                        po_detail_urls.append((t, h))
+                print(f"[nav] Opening {view_name} -> {view_url}")
+                eproc_page.goto(view_url, wait_until="networkidle", timeout=30000)
+                eproc_page.wait_for_timeout(1200)
+                scrape_current_view(f"{view_name}:default")
+
+                # Check for any Site <select> dropdown and iterate all options (e.g. Ireland, USA)
+                selects = eproc_page.locator("select")
+                sel_count = selects.count()
+                for si in range(sel_count):
+                    sel = selects.nth(si)
+                    opts = sel.evaluate(
+                        """el => Array.from(el.options).map(o => ({
+                            value: o.value, text: (o.text || '').trim(), selected: o.selected
+                        }))"""
+                    )
+                    if len(opts) <= 1:
+                        continue
+                    for opt in opts:
+                        if opt["selected"]:
+                            continue
+                        print(f"  [dropdown] {view_name} selecting '{opt['text']}' (value={opt['value']})...")
+                        try:
+                            with eproc_page.expect_navigation(wait_until="networkidle", timeout=20000):
+                                sel.select_option(value=opt["value"])
+                        except Exception:
+                            eproc_page.wait_for_timeout(2500)
+                        scrape_current_view(f"{view_name}:{opt['text']}")
+                        # Re-locate select after ASP.NET postback
+                        sel = eproc_page.locator("select").nth(si)
             except Exception as exc:
-                print(f"[warn] Could not load '{label}' ({url}): {exc}")
+                print(f"[warn] Error on {view_name}: {exc}")
 
-        # Also check Dashboard links for any direct PO numbers
-        for lnk in dash["links"]:
-            t = lnk["text"].strip()
-            h = lnk["href"]
-            if t.isdigit() and len(t) >= 7 and h.startswith("http") and h not in seen_urls:
-                seen_urls.add(h)
-                po_detail_urls.append((t, h))
-
-        # Fetch PO detail pages (up to 40 newest POs) via authenticated context.request
+        # Fetch PO detail pages (Read.aspx) for up to 50 POs
         po_details: dict[str, Any] = {}
         if po_detail_urls:
-            print(f"[api] Fetching detail pages for {min(len(po_detail_urls), 40)} POs...")
-            for po_num, po_url in po_detail_urls[:40]:
+            print(f"[api] Fetching {min(len(po_detail_urls), 50)} PO detail pages...")
+            for idx, (tag, po_url) in enumerate(po_detail_urls[:50], 1):
                 try:
                     eproc_page.goto(po_url, wait_until="domcontentloaded", timeout=20000)
-                    eproc_page.wait_for_timeout(800)
-                    po_details[po_num] = {
+                    eproc_page.wait_for_timeout(700)
+                    po_details[po_url] = {
+                        "tag": tag,
                         "url": po_url,
                         "body_text": eproc_page.inner_text("body")[:8000],
                     }
                 except Exception as exc:
-                    po_details[po_num] = {"url": po_url, "error": str(exc)}
+                    po_details[po_url] = {"tag": tag, "url": po_url, "error": str(exc)}
+                if idx % 10 == 0:
+                    print(f"  progress: {idx}/{min(len(po_detail_urls), 50)} PO details")
             print(f"[api] Captured {len(po_details)} PO detail pages.")
 
         context.close()
@@ -479,5 +493,5 @@ def fetch_lionbridge_eprocurement(
     }
     dest = out_dir / "lionbridge_eprocurement.json"
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Saved eProcurement data ({len(page_snapshots)} pages, {len(po_details)} PO details) to {dest}")
+    print(f"Saved eProcurement data ({len(page_snapshots)} view snapshots, {len(po_details)} PO details) to {dest}")
     return dest
