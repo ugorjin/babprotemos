@@ -351,13 +351,10 @@ def fetch_lionbridge_eprocurement(
     profile_dir: Path,
     timeout_sec: int = 300,
 ) -> Path:
-    """Open Lionbridge eProcurement reusing saved Lionbridge SSO profile and capture PO JSON + table rows."""
+    """Open Lionbridge eProcurement, wait for Dashboard SSO, and auto-scrape POs list & detail pages."""
     sync_playwright = _require_playwright()
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
-
-    captured_responses: list[dict[str, Any]] = []
-    captured_token: dict[str, str | None] = {"value": None}
 
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
@@ -367,83 +364,120 @@ def fetch_lionbridge_eprocurement(
         )
         page = context.pages[0] if context.pages else context.new_page()
 
-        def handle_request(req: Any) -> None:
-            auth = req.headers.get("authorization") or req.headers.get("Authorization")
-            if auth and auth.lower().startswith("bearer ") and len(auth) > 30:
-                if not captured_token["value"]:
-                    print(f"[detected] Captured Bearer token from {req.url[:80]}")
-                captured_token["value"] = auth.split(" ", 1)[1].strip()
-
-        def handle_response(resp: Any) -> None:
-            url = resp.url
-            if "lionbridge.com" not in url.lower() or resp.status != 200:
-                return
-            ct = (resp.headers.get("content-type") or "").lower()
-            if "json" not in ct:
-                return
-            try:
-                data = resp.json()
-                captured_responses.append({"url": url, "data": data})
-                size = len(data) if isinstance(data, list) else len(str(data))
-                print(f"[captured] {url[:110]} (size={size})")
-            except Exception:
-                pass
-
-        context.on("request", handle_request)
-        context.on("response", handle_response)
-
         print("Opening https://eprocurement.lionbridge.com/ ...")
-        print("1. Complete SSO login if prompted (reuses your saved Lionbridge profile).")
-        print("2. Open your Purchase Orders list (May–Dec 2026) and paginate/scroll through any pages.")
-        print("3. When done viewing the POs, type 'done' and press ENTER here.")
+        print("Complete SSO login if prompted. Waiting automatically for eProcurement Dashboard...")
         page.goto("https://eprocurement.lionbridge.com/", wait_until="domcontentloaded")
 
-        while True:
-            try:
-                ans = input("\n>>> Type 'done' and press ENTER once eProcurement POs have loaded: ").strip().lower()
-            except EOFError:
-                page.wait_for_timeout(5000)
-                break
-            if ans in {"done", "d", "ok", "y", "yes"}:
-                break
-            print("    (Waiting... type 'done' + ENTER when ready)")
+        # Non-blocking wait until Dashboard/En-US loads on any tab (keeps browser responsive!)
+        deadline = time.time() + timeout_sec
+        eproc_page = None
+        while time.time() < deadline and eproc_page is None:
+            for pg in context.pages:
+                u = pg.url.lower()
+                if "eprocurement.lionbridge.com" in u and "login" not in u and "signin" not in u:
+                    eproc_page = pg
+                    break
+            if eproc_page is None:
+                page.wait_for_timeout(1000)
 
-        # Also extract rendered HTML table rows and page text across all open Lionbridge tabs
+        if eproc_page is None:
+            context.close()
+            raise TimeoutError(f"Timed out after {timeout_sec}s waiting for eProcurement Dashboard.")
+
+        eproc_page.wait_for_load_state("networkidle", timeout=30000)
+        eproc_page.wait_for_timeout(1500)
+        print(f"[detected] Logged into {eproc_page.url}")
+
+        def scrape_page(pg: Any) -> dict[str, Any]:
+            tables = pg.evaluate(
+                """() => Array.from(document.querySelectorAll('table')).map(tbl =>
+                    Array.from(tbl.querySelectorAll('tr')).map(tr =>
+                        Array.from(tr.querySelectorAll('th,td')).map(c => (c.innerText || '').trim())
+                    ).filter(row => row.some(Boolean))
+                ).filter(t => t.length > 0)"""
+            )
+            links = pg.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+                    text: (a.innerText || '').trim(),
+                    href: a.href
+                })).filter(x => x.text || x.href)"""
+            )
+            return {
+                "url": pg.url,
+                "tables": tables,
+                "links": links[:200],
+                "body_text": pg.inner_text("body")[:25000],
+            }
+
         page_snapshots: list[dict[str, Any]] = []
-        for pg in context.pages:
-            if "lionbridge.com" not in pg.url.lower():
+        dash = scrape_page(eproc_page)
+        page_snapshots.append(dash)
+        print(f"[scraped] Dashboard ({len(dash['tables'])} tables, {len(dash['links'])} links)")
+
+        # Collect POs tab, Invoices tab, and "More..." link URLs from Dashboard
+        follow_urls: list[tuple[str, str]] = []
+        seen_urls: set[str] = {eproc_page.url}
+        for lnk in dash["links"]:
+            txt = lnk["text"].strip().lower()
+            href = lnk["href"]
+            if not href.startswith("http") or "eprocurement.lionbridge.com" not in href.lower():
                 continue
+            if txt in {"pos", "more...", "more", "invoices"} and href not in seen_urls:
+                seen_urls.add(href)
+                follow_urls.append((lnk["text"].strip(), href))
+
+        # Navigate each key tab (POs, More..., Invoices) automatically
+        po_detail_urls: list[tuple[str, str]] = []
+        for label, url in follow_urls:
             try:
-                tables = pg.evaluate(
-                    """() => Array.from(document.querySelectorAll('table')).map(tbl =>
-                        Array.from(tbl.querySelectorAll('tr')).map(tr =>
-                            Array.from(tr.querySelectorAll('th,td')).map(c => (c.innerText || '').trim())
-                        ).filter(row => row.some(Boolean))
-                    ).filter(t => t.length > 0)"""
-                )
-                body_text = pg.inner_text("body")[:25000]
-                page_snapshots.append({"url": pg.url, "tables": tables, "body_text": body_text})
+                print(f"[nav] Opening '{label}' -> {url}")
+                eproc_page.goto(url, wait_until="networkidle", timeout=30000)
+                eproc_page.wait_for_timeout(1500)
+                snap = scrape_page(eproc_page)
+                page_snapshots.append(snap)
+                print(f"[scraped] '{label}' ({len(snap['tables'])} tables, {len(snap['links'])} links)")
+                for lnk in snap["links"]:
+                    t = lnk["text"].strip()
+                    h = lnk["href"]
+                    if t.isdigit() and len(t) >= 7 and h.startswith("http") and h not in seen_urls:
+                        seen_urls.add(h)
+                        po_detail_urls.append((t, h))
             except Exception as exc:
-                page_snapshots.append({"url": pg.url, "error": str(exc)})
+                print(f"[warn] Could not load '{label}' ({url}): {exc}")
+
+        # Also check Dashboard links for any direct PO numbers
+        for lnk in dash["links"]:
+            t = lnk["text"].strip()
+            h = lnk["href"]
+            if t.isdigit() and len(t) >= 7 and h.startswith("http") and h not in seen_urls:
+                seen_urls.add(h)
+                po_detail_urls.append((t, h))
+
+        # Fetch PO detail pages (up to 40 newest POs) via authenticated context.request
+        po_details: dict[str, Any] = {}
+        if po_detail_urls:
+            print(f"[api] Fetching detail pages for {min(len(po_detail_urls), 40)} POs...")
+            for po_num, po_url in po_detail_urls[:40]:
+                try:
+                    eproc_page.goto(po_url, wait_until="domcontentloaded", timeout=20000)
+                    eproc_page.wait_for_timeout(800)
+                    po_details[po_num] = {
+                        "url": po_url,
+                        "body_text": eproc_page.inner_text("body")[:8000],
+                    }
+                except Exception as exc:
+                    po_details[po_num] = {"url": po_url, "error": str(exc)}
+            print(f"[api] Captured {len(po_details)} PO detail pages.")
 
         context.close()
 
     payload = {
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "lionbridge_eprocurement",
-        "token_captured": bool(captured_token["value"]),
-        "intercepted_responses": captured_responses,
         "page_snapshots": page_snapshots,
+        "po_details": po_details,
     }
     dest = out_dir / "lionbridge_eprocurement.json"
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    total_rows = sum(
-        sum(len(t) for t in ps.get("tables", []))
-        for ps in page_snapshots
-        if isinstance(ps, dict)
-    )
-    print(
-        f"Saved eProcurement data ({len(captured_responses)} JSON responses, "
-        f"{total_rows} HTML table rows) to {dest}"
-    )
+    print(f"Saved eProcurement data ({len(page_snapshots)} pages, {len(po_details)} PO details) to {dest}")
     return dest
