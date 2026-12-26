@@ -14,6 +14,7 @@ from .fetchers import (
     fetch_lionbridge_completed_jobs,
     fetch_lionbridge_eprocurement,
     fetch_symfonie_tasks,
+    fetch_welocalize_tasks,
 )
 from .guards import DEFAULT_MIN_LOCAL_ID, is_known_dummy_receivable
 from .lionbridge import build_lionbridge_plan, load_lionbridge_jobs
@@ -225,6 +226,15 @@ def cmd_fetch_symfonie(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fetch_welocalize(args: argparse.Namespace) -> int:
+    fetch_welocalize_tasks(
+        out_dir=Path(args.out_dir),
+        profile_dir=Path(args.profile_dir),
+        timeout_sec=args.timeout,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="babprotemos", description="Safe Protemos receivables updater")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -303,6 +313,15 @@ def main(argv: list[str] | None = None) -> int:
     p_fsym.add_argument("--since", default="2026-04-25")
     p_fsym.add_argument("--timeout", type=int, default=300)
     p_fsym.set_defaults(func=cmd_fetch_symfonie)
+
+    p_fwel = sub.add_parser(
+        "fetch-welocalize",
+        help="Open headed Chromium for Welocalize Junction Okta SSO and save task/PO JSON until closed",
+    )
+    p_fwel.add_argument("--out-dir", default="data/external")
+    p_fwel.add_argument("--profile-dir", default="data/browser_profile/welocalize")
+    p_fwel.add_argument("--timeout", type=int, default=600)
+    p_fwel.set_defaults(func=cmd_fetch_welocalize)
 
     args = parser.parse_args(argv)
     return args.func(args)

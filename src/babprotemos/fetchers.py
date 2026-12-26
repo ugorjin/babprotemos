@@ -496,3 +496,83 @@ def fetch_lionbridge_eprocurement(
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"Saved eProcurement data ({len(page_snapshots)} view snapshots, {len(po_details)} PO details) to {dest}")
     return dest
+
+
+def fetch_welocalize_tasks(
+    out_dir: Path,
+    profile_dir: Path,
+    timeout_sec: int = 300,
+) -> Path:
+    """Open Welocalize Junction in headed Chromium, capture all task/PO JSON responses until window is closed."""
+    sync_playwright = _require_playwright()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    captured_responses: list[dict[str, Any]] = []
+    captured_token: dict[str, str | None] = {"value": None}
+
+    with sync_playwright() as p:
+        context = p.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            headless=False,
+            viewport={"width": 1280, "height": 860},
+        )
+        page = context.pages[0] if context.pages else context.new_page()
+
+        def handle_request(req: Any) -> None:
+            auth = req.headers.get("authorization") or req.headers.get("Authorization")
+            if auth and auth.lower().startswith("bearer ") and len(auth) > 30:
+                if not captured_token["value"]:
+                    print(f"[detected] Captured Bearer token from {req.url[:80]}")
+                captured_token["value"] = auth.split(" ", 1)[1].strip()
+
+        def handle_response(resp: Any) -> None:
+            url = resp.url
+            if "welocalize.com" not in url.lower() or resp.status != 200:
+                return
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "json" not in ct:
+                return
+            try:
+                data = resp.json()
+                captured_responses.append({"url": url, "data": data})
+                size = len(data) if isinstance(data, list) else len(str(data))
+                print(f"[captured] {url[:110]} (size={size})")
+            except Exception:
+                pass
+
+        context.on("request", handle_request)
+        context.on("response", handle_response)
+
+        print("Opening https://junction.welocalize.com/vendor-portal/tasks ...")
+        print("1. Complete Okta SSO login in the Chromium window.")
+        print("2. View Completed Tasks / Purchase Orders (or search P48960, P76024, P103267, P103762, P113148, P117483, P122909).")
+        print("3. When done, simply CLOSE the Chromium window to save data/external/welocalize_tasks.json.")
+        page.goto("https://junction.welocalize.com/vendor-portal/tasks", wait_until="domcontentloaded")
+
+        # Non-blocking wait until user closes the browser window (keeps UI 100% responsive)
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            open_pages = [pg for pg in context.pages if not pg.is_closed()]
+            if not open_pages:
+                break
+            try:
+                open_pages[0].wait_for_timeout(500)
+            except Exception:
+                break
+
+        try:
+            context.close()
+        except Exception:
+            pass
+
+    payload = {
+        "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source": "welocalize_junction",
+        "token_captured": bool(captured_token["value"]),
+        "intercepted_responses": captured_responses,
+    }
+    dest = out_dir / "welocalize_tasks.json"
+    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"Saved Welocalize data ({len(captured_responses)} JSON responses) to {dest}")
+    return dest
