@@ -10,7 +10,11 @@ from pathlib import Path
 
 from .apply import apply_plan
 from .client import ProtemosClient
-from .fetchers import fetch_lionbridge_completed_jobs, fetch_symfonie_tasks
+from .fetchers import (
+    fetch_lionbridge_completed_jobs,
+    fetch_lionbridge_eprocurement,
+    fetch_symfonie_tasks,
+)
 from .guards import DEFAULT_MIN_LOCAL_ID, is_known_dummy_receivable
 from .lionbridge import build_lionbridge_plan, load_lionbridge_jobs
 from .rws_ls import build_rws_ls_plan, load_rws_ls_pos
@@ -202,6 +206,15 @@ def cmd_fetch_lionbridge(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fetch_eprocurement(args: argparse.Namespace) -> int:
+    fetch_lionbridge_eprocurement(
+        out_dir=Path(args.out_dir),
+        profile_dir=Path(args.profile_dir),
+        timeout_sec=args.timeout,
+    )
+    return 0
+
+
 def cmd_fetch_symfonie(args: argparse.Namespace) -> int:
     fetch_symfonie_tasks(
         out_dir=Path(args.out_dir),
@@ -272,13 +285,22 @@ def main(argv: list[str] | None = None) -> int:
     p_flb.add_argument("--timeout", type=int, default=300)
     p_flb.set_defaults(func=cmd_fetch_lionbridge)
 
+    p_fep = sub.add_parser(
+        "fetch-eprocurement",
+        help="Open headed Chromium for Lionbridge eProcurement SSO and save PO JSON + table rows",
+    )
+    p_fep.add_argument("--out-dir", default="data/external")
+    p_fep.add_argument("--profile-dir", default="data/browser_profile/lionbridge")
+    p_fep.add_argument("--timeout", type=int, default=300)
+    p_fep.set_defaults(func=cmd_fetch_eprocurement)
+
     p_fsym = sub.add_parser(
         "fetch-symfonie",
         help="Open headed Chromium for RWS Symfonie SSO and save OData tasks + finances",
     )
     p_fsym.add_argument("--out-dir", default="data/external")
     p_fsym.add_argument("--profile-dir", default="data/browser_profile/symfonie")
-    p_fsym.add_argument("--since", default="2026-05-01")
+    p_fsym.add_argument("--since", default="2026-04-25")
     p_fsym.add_argument("--timeout", type=int, default=300)
     p_fsym.set_defaults(func=cmd_fetch_symfonie)
 

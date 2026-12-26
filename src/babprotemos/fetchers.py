@@ -344,3 +344,106 @@ def fetch_symfonie_tasks(
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"Saved Symfonie data ({len(recent_tasks)} tasks, {len(task_financials)} financials) to {dest}")
     return dest
+
+
+def fetch_lionbridge_eprocurement(
+    out_dir: Path,
+    profile_dir: Path,
+    timeout_sec: int = 300,
+) -> Path:
+    """Open Lionbridge eProcurement reusing saved Lionbridge SSO profile and capture PO JSON + table rows."""
+    sync_playwright = _require_playwright()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    captured_responses: list[dict[str, Any]] = []
+    captured_token: dict[str, str | None] = {"value": None}
+
+    with sync_playwright() as p:
+        context = p.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            headless=False,
+            viewport={"width": 1280, "height": 860},
+        )
+        page = context.pages[0] if context.pages else context.new_page()
+
+        def handle_request(req: Any) -> None:
+            auth = req.headers.get("authorization") or req.headers.get("Authorization")
+            if auth and auth.lower().startswith("bearer ") and len(auth) > 30:
+                if not captured_token["value"]:
+                    print(f"[detected] Captured Bearer token from {req.url[:80]}")
+                captured_token["value"] = auth.split(" ", 1)[1].strip()
+
+        def handle_response(resp: Any) -> None:
+            url = resp.url
+            if "lionbridge.com" not in url.lower() or resp.status != 200:
+                return
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "json" not in ct:
+                return
+            try:
+                data = resp.json()
+                captured_responses.append({"url": url, "data": data})
+                size = len(data) if isinstance(data, list) else len(str(data))
+                print(f"[captured] {url[:110]} (size={size})")
+            except Exception:
+                pass
+
+        context.on("request", handle_request)
+        context.on("response", handle_response)
+
+        print("Opening https://eprocurement.lionbridge.com/ ...")
+        print("1. Complete SSO login if prompted (reuses your saved Lionbridge profile).")
+        print("2. Open your Purchase Orders list (May–Dec 2026) and paginate/scroll through any pages.")
+        print("3. When done viewing the POs, type 'done' and press ENTER here.")
+        page.goto("https://eprocurement.lionbridge.com/", wait_until="domcontentloaded")
+
+        while True:
+            try:
+                ans = input("\n>>> Type 'done' and press ENTER once eProcurement POs have loaded: ").strip().lower()
+            except EOFError:
+                page.wait_for_timeout(5000)
+                break
+            if ans in {"done", "d", "ok", "y", "yes"}:
+                break
+            print("    (Waiting... type 'done' + ENTER when ready)")
+
+        # Also extract rendered HTML table rows and page text across all open Lionbridge tabs
+        page_snapshots: list[dict[str, Any]] = []
+        for pg in context.pages:
+            if "lionbridge.com" not in pg.url.lower():
+                continue
+            try:
+                tables = pg.evaluate(
+                    """() => Array.from(document.querySelectorAll('table')).map(tbl =>
+                        Array.from(tbl.querySelectorAll('tr')).map(tr =>
+                            Array.from(tr.querySelectorAll('th,td')).map(c => (c.innerText || '').trim())
+                        ).filter(row => row.some(Boolean))
+                    ).filter(t => t.length > 0)"""
+                )
+                body_text = pg.inner_text("body")[:25000]
+                page_snapshots.append({"url": pg.url, "tables": tables, "body_text": body_text})
+            except Exception as exc:
+                page_snapshots.append({"url": pg.url, "error": str(exc)})
+
+        context.close()
+
+    payload = {
+        "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source": "lionbridge_eprocurement",
+        "token_captured": bool(captured_token["value"]),
+        "intercepted_responses": captured_responses,
+        "page_snapshots": page_snapshots,
+    }
+    dest = out_dir / "lionbridge_eprocurement.json"
+    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    total_rows = sum(
+        sum(len(t) for t in ps.get("tables", []))
+        for ps in page_snapshots
+        if isinstance(ps, dict)
+    )
+    print(
+        f"Saved eProcurement data ({len(captured_responses)} JSON responses, "
+        f"{total_rows} HTML table rows) to {dest}"
+    )
+    return dest
