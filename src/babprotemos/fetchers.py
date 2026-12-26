@@ -501,22 +501,15 @@ def fetch_lionbridge_eprocurement(
 def fetch_welocalize_tasks(
     out_dir: Path,
     profile_dir: Path,
-    timeout_sec: int = 600,
+    timeout_sec: int = 300,
 ) -> Path:
-    """Open Welocalize Junction in headed Chromium, capture all API JSON + visible page text until closed."""
+    """Open Welocalize Junction, wait for Okta SSO, and auto-paginate hypnos.welocalize.tools task history."""
     sync_playwright = _require_playwright()
     out_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    captured_responses: list[dict[str, Any]] = []
-    page_snapshots: dict[str, dict[str, Any]] = {}
-    captured_token: dict[str, str | None] = {"value": None}
-
-    skip_hosts = (
-        "google-analytics", "googletagmanager", "datadog", "sentry.io",
-        "segment.io", "launchdarkly", "hotjar", "pendo.io", "okta.com",
-        "oktacdn.com", "fonts.googleapis", "intercom",
-    )
+    captured_headers: dict[str, str] = {}
+    ready = {"ok": False}
 
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
@@ -527,80 +520,74 @@ def fetch_welocalize_tasks(
         page = context.pages[0] if context.pages else context.new_page()
 
         def handle_request(req: Any) -> None:
-            auth = req.headers.get("authorization") or req.headers.get("Authorization")
-            if auth and auth.lower().startswith("bearer ") and len(auth) > 30:
-                if not captured_token["value"]:
-                    print(f"[detected] Captured Bearer token from {req.url[:80]}")
-                captured_token["value"] = auth.split(" ", 1)[1].strip()
+            if "hypnos.welocalize.tools" in req.url.lower():
+                hdrs = req.headers
+                for k in ("authorization", "x-auth-token", "x-api-key"):
+                    if hdrs.get(k):
+                        captured_headers[k] = hdrs[k]
 
         def handle_response(resp: Any) -> None:
-            url = resp.url
-            u_lo = url.lower()
-            if resp.status != 200 or any(h in u_lo for h in skip_hosts):
-                return
-            ct = (resp.headers.get("content-type") or "").lower()
-            if "json" not in ct and "graphql" not in u_lo:
-                return
-            try:
-                data = resp.json()
-                captured_responses.append({"url": url, "data": data})
-                size = len(data) if isinstance(data, list) else len(str(data))
-                if size > 50:
-                    print(f"[captured] {url[:110]} (size={size})")
-            except Exception:
-                pass
+            if "hypnos.welocalize.tools/v" in resp.url.lower() and resp.status == 200:
+                if not ready["ok"]:
+                    print(f"[detected] Authenticated hypnos.welocalize.tools session ({resp.url[:80]})")
+                ready["ok"] = True
 
         context.on("request", handle_request)
         context.on("response", handle_response)
 
         print("Opening https://junction.welocalize.com/vendor-portal/tasks ...")
-        print("1. Complete Okta SSO login if prompted (profile is saved).")
-        print("2. Open Completed Tasks / Purchase Orders (or search P48960, P76024, P103267, P103762, P113148, P117483, P122909).")
-        print("3. When done, simply CLOSE the Chromium window to save data/external/welocalize_tasks.json.")
+        print("Complete Okta SSO login if prompted. Waiting automatically for hypnos.welocalize.tools...")
         page.goto("https://junction.welocalize.com/vendor-portal/tasks", wait_until="domcontentloaded")
 
-        # Non-blocking loop: periodically snapshot visible page text/tables until user closes Chromium
         deadline = time.time() + timeout_sec
-        tick = 0
-        while time.time() < deadline:
-            open_pages = [pg for pg in context.pages if not pg.is_closed()]
-            if not open_pages:
-                break
-            if tick % 4 == 0:
-                for pg in open_pages:
-                    try:
-                        u = pg.url
-                        if "junction.welocalize.com" in u.lower() and "/auth/" not in u.lower():
-                            txt = pg.inner_text("body")[:25000]
-                            if txt and len(txt.strip()) > 100:
-                                key = f"{u}#{len(txt)//500}"
-                                if key not in page_snapshots:
-                                    page_snapshots[key] = {"url": u, "body_text": txt}
-                                    print(f"[snapshot] Captured visible text on {u[:90]} ({len(txt)} chars)")
-                    except Exception:
-                        pass
-            tick += 1
-            try:
-                open_pages[0].wait_for_timeout(500)
-            except Exception:
-                break
+        while time.time() < deadline and not ready["ok"]:
+            page.wait_for_timeout(1000)
 
-        try:
+        if not ready["ok"]:
             context.close()
-        except Exception:
-            pass
+            raise TimeoutError(f"Timed out after {timeout_sec}s waiting for Welocalize Junction login.")
 
+        page.wait_for_timeout(1500)
+
+        # Auto-paginate ALL completed tasks from 2026-05-01 through 2026-12-31
+        req_headers = {"Accept": "application/json", **captured_headers}
+        all_tasks: dict[int, dict[str, Any]] = {}
+        offset = 0
+        limit = 100
+        print("Fetching ALL Welocalize completed tasks (2026-05-01 through 2026-12-31)...")
+        for _ in range(30):
+            url = (
+                "https://hypnos.welocalize.tools/v2/task-list/history"
+                f"?%24limit={limit}&%24offset={offset}&%24order_by=dueDate&%24order_dir=desc"
+                "&%24min.completedDate=2026-05-01T00%3A00%3A00.000Z"
+                "&%24max.completedDate=2026-12-31T23%3A59%3A59.999Z"
+            )
+            resp = context.request.get(url, headers=req_headers, timeout=30000)
+            if not resp.ok:
+                print(f"  [api] offset={offset} -> HTTP {resp.status}: {resp.text()[:200]}")
+                break
+            body = resp.json()
+            rows = body.get("data", []) if isinstance(body, dict) else (body if isinstance(body, list) else [])
+            meta = body.get("meta", {}) if isinstance(body, dict) else {}
+            for r in rows:
+                tid = r.get("taskId")
+                if tid is not None:
+                    all_tasks[int(tid)] = r
+            print(f"  [api] offset={offset}: fetched {len(rows)} rows (total unique: {len(all_tasks)}, meta={meta})")
+            if len(rows) < limit:
+                break
+            offset += limit
+
+        context.close()
+
+    tasks_list = sorted(all_tasks.values(), key=lambda x: str(x.get("completedDate") or ""))
     payload = {
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": "welocalize_junction",
-        "token_captured": bool(captured_token["value"]),
-        "intercepted_responses": captured_responses,
-        "page_snapshots": list(page_snapshots.values()),
+        "tasks_count": len(tasks_list),
+        "tasks": tasks_list,
     }
     dest = out_dir / "welocalize_tasks.json"
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(
-        f"Saved Welocalize data ({len(captured_responses)} JSON responses, "
-        f"{len(page_snapshots)} page snapshots) to {dest}"
-    )
+    print(f"Saved {len(tasks_list)} Welocalize completed tasks to {dest}")
     return dest
